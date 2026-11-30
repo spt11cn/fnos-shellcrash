@@ -42,7 +42,7 @@
 
 1. 取 `ShellCrashDeployer.exe`（单文件、免安装，Windows 10/11）：直接下载仓库里的
    [`dist/ShellCrashDeployer.exe`](dist/ShellCrashDeployer.exe)，或到
-   [Releases](https://github.com/spt11cn/fnos-shellcrash/releases) 页面取最新版（当前 **v1.6**）。
+   [Releases](https://github.com/spt11cn/fnos-shellcrash/releases) 页面取最新版（当前 **v1.7**）。
 
    校验（可选）：`certutil -hashfile ShellCrashDeployer.exe SHA256` 应为
    `189ae7f1cdfa36d5ea50404e340e6095a15c95b74a9676d96f85426a26372d5f`（14,919,883 字节）。
