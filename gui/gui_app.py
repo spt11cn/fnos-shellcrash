@@ -17,6 +17,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import shlex
 import socket
 import sys
@@ -47,12 +48,19 @@ except Exception:  # 开发态直接读目录
                 SCRIPTS[_n] = f.read()
 
 APP_NAME = "ShellCrash 飞牛 NAS 部署器"
-VERSION = "1.5"
+VERSION = "1.6"
 TOKEN = secrets.token_urlsafe(18)
 
 RUNS = {}
 RUNS_LOCK = threading.Lock()
-STATE = {"last_ping": time.time(), "httpd": None, "port": 0}
+BEAT_LOCK = threading.Lock()
+# beats 里挂着的是「页面当前打开着的长连接」。连接不断 = 页面一定还在（标签页被冻结也不影响，
+# 浏览器冻结的只是 JS 定时器，TCP 连接照旧），因此不会再把还开着的页面误判成已关闭。
+STATE = {"last_ping": time.time(), "httpd": None, "port": 0, "page_closed": None,
+         "beats": {}, "beat_seen": False, "inflight": 0, "exiting": False}
+
+EXIT_GRACE = 10     # 收到 bye 且长连接已断，再等这么久（留给刷新/重开）才退出
+BEAT_SILENCE = 15   # 没收到 bye（标签页被直接杀掉/浏览器崩掉）但连接已断，等这么久再退出
 
 
 def any_run_active():
@@ -63,6 +71,7 @@ def any_run_active():
 def shutdown_app(delay=0.4):
     def _do():
         time.sleep(delay)
+        STATE["exiting"] = True
         try:
             if STATE.get("httpd"):
                 STATE["httpd"].shutdown()
@@ -73,16 +82,41 @@ def shutdown_app(delay=0.4):
 
 
 def watchdog(idle=180):
-    """页面关闭后（超过 idle 秒没心跳且无任务在跑）自动退出，避免留下后台进程。"""
+    """页面真的关掉了才退出。
+
+    判断依据从「定时器心跳」换成「长连接是否还在」（/api/beat）：
+      · 页面开着 → 始终挂着一条 beat 连接，哪怕标签页被浏览器冻结（JS 定时器暂停）
+        也不会退出，不会再出现「页面明明还开着却提示后台服务已退出」。
+      · 页面关掉 → 浏览器立刻断开 socket，服务端 select 读到 EOF，
+        等 EXIT_GRACE 秒（给刷新留窗口）后退出。
+      · 任务执行中 → 一律不退出。
+    """
     while True:
-        time.sleep(15)
+        time.sleep(0.5)
         if STATE["httpd"] is None:
             continue
+        now = time.time()
         if any_run_active():
-            STATE["last_ping"] = time.time()   # 有任务在跑就不算闲置
+            STATE["last_ping"] = now
             continue
-        if time.time() - STATE["last_ping"] > idle:
+        with BEAT_LOCK:
+            alive = len(STATE["beats"])
+        if alive:
+            STATE["last_ping"] = now
+            continue
+        quiet = now - STATE["last_ping"]
+        pc = STATE.get("page_closed")
+        if STATE["beat_seen"]:
+            limit = EXIT_GRACE if pc is not None else BEAT_SILENCE
+            if quiet > limit:
+                shutdown_app(0)
+                return
+        elif pc is not None and now - pc > EXIT_GRACE:
             shutdown_app(0)
+            return
+        if quiet > idle:
+            shutdown_app(0)
+            return
 
 
 # ============================================================
@@ -136,7 +170,7 @@ def guess_prefix():
 
 
 def local_subnets():
-    """返回本机所有（含非默认路由网卡）的 /24 前缀，如 ['192.168.11', '192.168.1']"""
+    """返回本机所有（含非默认路由网卡）的 /24 前缀，如 ['192.168.31', '192.168.3']"""
     prefixes = []
     try:
         if os.name == "nt":
@@ -521,7 +555,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <h2>1. 选择飞牛 NAS</h2>
       <div class="row">
-        <input id="prefix" placeholder="192.168.1" style="flex:2">
+        <input id="prefix" placeholder="192.168.3" style="flex:2">
         <button id="btnScan" style="flex:1">扫描局域网</button>
       </div>
       <div class="hint" id="subnetHint">留空则扫描本机所有网段；NAS 不在同一网段时，改成它的前三位</div>
@@ -529,7 +563,7 @@ PAGE = r"""<!DOCTYPE html>
         <div class="hint" style="padding:12px">点「扫描局域网」自动发现，或直接在下方手填 IP</div>
       </div>
       <label>NAS 地址</label>
-      <input id="host" placeholder="192.168.1.100">
+      <input id="host" placeholder="192.168.3.5">
     </div>
 
     <div class="card">
@@ -549,7 +583,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <h2>3. 部署参数</h2>
       <label>局域网网段（要走代理的网段）</label>
-      <input id="cidr" placeholder="192.168.1.0/24">
+      <input id="cidr" placeholder="192.168.3.0/24">
       <label>订阅地址（可留空，装完在菜单里导入）</label>
       <input id="sub" placeholder="https://...">
       <div class="row">
@@ -743,9 +777,25 @@ document.getElementById('btnExit').onclick = async () => {
     '<div style="display:flex;align-items:center;justify-content:center;height:100vh;' +
     'font:15px/1.7 &quot;Microsoft YaHei&quot;,sans-serif;color:#374151;text-align:center">' +
     '<div>程序已退出，可以关闭这个标签页了。<br>' +
-    '<span style="color:#9ca3af;font-size:13px">下次使用请重新双击 ShellCrashDeployer.exe</span></div></div>';
+    '<span style="color:#9ca3af;font-size:13px">下次使用请重新双击 ShellCrash部署器.exe</span></div></div>';
 };
-setInterval(()=>{ fetch('/api/ping').catch(()=>{}); }, 10000);
+// 主心跳：一条挂住不返回的长连接。页面开着这条连接就在，页面一关立刻断开，后台据此退出。
+// 标签页被冻结/切到后台都不影响这条连接，所以不会把还开着的页面误判为已关闭。
+(async function beatLoop(){
+  while(true){
+    try{await fetch('/api/beat',{cache:'no-store'})}catch(e){}
+    await new Promise(r=>setTimeout(r,500));
+  }
+})();
+setInterval(()=>{ fetch('/api/ping').catch(()=>{}); }, 5000);
+// 页面关闭/刷新时通知后台：sendBeacon 发 POST，另有 keepalive fetch 双保险。
+// 刷新场景：pagehide 发 bye → 新页面加载后 ping 会撤销，不会误关。
+function sendBye(){
+  try{ if(navigator.sendBeacon){navigator.sendBeacon('/api/bye','')} }catch(e){}
+  try{ fetch('/api/bye',{method:'POST',keepalive:true}).catch(()=>{}) }catch(e){}
+}
+window.addEventListener('pagehide', sendBye);
+window.addEventListener('beforeunload', sendBye);
 
 // ---- 初始化 ----
 (async ()=>{
@@ -897,7 +947,40 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _beat(self):
+        """长连接心跳：请求挂住不返回，直到页面关闭（socket EOF）或程序退出。"""
+        tok = secrets.token_hex(6)
+        STATE["beat_seen"] = True
+        STATE["last_ping"] = time.time()
+        with BEAT_LOCK:
+            STATE["beats"][tok] = time.time()
+        try:
+            while not STATE.get("exiting"):
+                try:
+                    r, _, _ = select.select([self.connection], [], [], 0.5)
+                except Exception:
+                    break
+                if not r:
+                    continue
+                try:
+                    chunk = self.connection.recv(1, socket.MSG_PEEK)
+                except Exception:
+                    chunk = b""
+                if not chunk:
+                    break  # EOF：页面已关闭
+                break  # 意外数据，收尾重连
+        finally:
+            with BEAT_LOCK:
+                STATE["beats"].pop(tok, None)
+            STATE["last_ping"] = time.time()
+        try:
+            self._send(200, {"ok": True})
+        except Exception:
+            pass
+
     def do_GET(self):
+        if self.path.startswith("/api/beat"):
+            return self._beat()
         if self.path in ("/", "/index.html"):
             html = (PAGE.replace("__APP_NAME__", APP_NAME)
                         .replace("__VERSION__", VERSION)
@@ -906,9 +989,17 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/ping"):
             # 心跳：不需要 token，同时用于「重复双击就切到已有窗口」的探测
             STATE["last_ping"] = time.time()
+            STATE["page_closed"] = None  # 有新心跳=页面仍在，撤销待执行的关闭
+            with BEAT_LOCK:
+                beats = len(STATE["beats"])
             return self._send(200, {"app": APP_NAME, "version": VERSION,
                                     "port": STATE.get("port"),
-                                    "busy": any_run_active()})
+                                    "busy": any_run_active(), "beats": beats})
+        if self.path.startswith("/api/bye"):
+            # 页面关闭信号：sendBeacon 发的是 POST，这里兼容 GET 请求。
+            if STATE.get("page_closed") is None:
+                STATE["page_closed"] = time.time()
+            return self._send(200, {"ok": True})
         if not self._auth():
             return self._send(403, {"error": "无权限"})
         if self.path.startswith("/api/log"):
@@ -935,6 +1026,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
+        # sendBeacon('/api/bye') 是 POST 且不能带自定义 header，必须免鉴权处理
+        if self.path.startswith("/api/bye"):
+            if STATE.get("page_closed") is None:
+                STATE["page_closed"] = time.time()
+            return self._send(200, {"ok": True})
         if not self._auth():
             return self._send(403, {"error": "无权限"})
         body = self._body()
@@ -942,7 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
             prefix = (body.get("prefix") or "").strip()
             if prefix:
                 if not re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", prefix):
-                    return self._send(400, {"error": "网段格式应为 192.168.1"})
+                    return self._send(400, {"error": "网段格式应为 192.168.3"})
                 prefixes = [prefix]
             else:
                 prefixes = local_subnets()[:3]
@@ -981,6 +1077,7 @@ def serve(port, open_browser=True):
     STATE["httpd"] = httpd
     STATE["port"] = port
     STATE["last_ping"] = time.time()
+    STATE["page_closed"] = None
     url = "http://127.0.0.1:%d/" % port
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
@@ -1019,7 +1116,7 @@ def cli():
     p.add_argument("--sudo-pwd", dest="sudo_pwd")
     p.add_argument("--cidr")
     p.add_argument("--sub")
-    p.add_argument("--scan", help="扫描网段前缀，如 192.168.1")
+    p.add_argument("--scan", help="扫描网段前缀，如 192.168.3")
     p.add_argument("--port", type=int, default=8799)
     p.add_argument("--serve", action="store_true", help="仅启动界面服务")
     p.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
@@ -1067,7 +1164,7 @@ def main():
                 0,
                 "检测到一个旧版程序还在后台运行（占用端口 %d，旧版没有「退出程序」按钮）。\n\n"
                 "请按 Ctrl+Shift+Esc 打开任务管理器，在「详细信息」里找到\n"
-                "ShellCrashDeployer.exe，全部结束掉，然后重新双击本程序。\n\n"
+                "ShellCrash部署器.exe，全部结束掉，然后重新双击本程序。\n\n"
                 "（也可以继续用旧版页面：http://127.0.0.1:%d/）" % (old, old),
                 APP_NAME, 0x40)
         except Exception:
