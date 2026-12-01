@@ -12,6 +12,7 @@ ShellCrash 飞牛 NAS 部署器
 """
 
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -48,8 +49,11 @@ except Exception:  # 开发态直接读目录
                 SCRIPTS[_n] = f.read()
 
 APP_NAME = "ShellCrash 飞牛 NAS 部署器"
-VERSION = "1.7"
+VERSION = "1.8"
 TOKEN = secrets.token_urlsafe(18)
+# 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
+# 旧页面发现自己的 TID 与后台不一致 = 后台已经换了一个新进程 → 自动刷新拿新页面。
+TID = hashlib.sha256(TOKEN.encode()).hexdigest()[:12]
 
 RUNS = {}
 RUNS_LOCK = threading.Lock()
@@ -61,6 +65,27 @@ STATE = {"last_ping": time.time(), "httpd": None, "port": 0, "page_closed": None
 
 EXIT_GRACE = 10     # 收到 bye 且长连接已断，再等这么久（留给刷新/重开）才退出
 BEAT_SILENCE = 15   # 没收到 bye（标签页被直接杀掉/浏览器崩掉）但连接已断，等这么久再退出
+
+LOG_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ShellCrashDeployer")
+LOG_PATH = os.path.join(LOG_DIR, "app.log")
+LOG_LOCK = threading.Lock()
+
+
+def applog(msg):
+    """运行日志：排查「后台已退出」「怎么自己刷新了」这类问题时直接看它。"""
+    line = "%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg)
+    try:
+        with LOG_LOCK:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 256 * 1024:
+                with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
+                    tail = f.readlines()[-800:]
+                with open(LOG_PATH, "w", encoding="utf-8") as f:
+                    f.writelines(tail)
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
 
 
 def any_run_active():
@@ -109,12 +134,15 @@ def watchdog(idle=180):
         if STATE["beat_seen"]:
             limit = EXIT_GRACE if pc is not None else BEAT_SILENCE
             if quiet > limit:
+                applog("退出：页面长连接已断开，%.1fs 无请求（bye=%s）" % (quiet, "是" if pc else "否"))
                 shutdown_app(0)
                 return
         elif pc is not None and now - pc > EXIT_GRACE:
+            applog("退出：bye 后 %.1fs 无请求" % (now - pc))
             shutdown_app(0)
             return
         if quiet > idle:
+            applog("退出：空闲 %.0fs" % quiet)
             shutdown_app(0)
             return
 
@@ -624,6 +652,8 @@ PAGE = r"""<!DOCTYPE html>
 
 <script>
 const TOKEN = "__TOKEN__";
+const TID = "__TID__";   // 本页面对应的后台进程指纹；/api/ping 返回的不一致 = 后台换了进程
+let EXITING = false;     // 用户点了「退出程序」：之后不再提示后台已退出、也不再自动刷新
 let curRun = null, pollTimer = null, lastIdx = 0;
 const logEl = document.getElementById('log');
 
@@ -650,9 +680,63 @@ async function api(path, body){
     headers: {'Content-Type':'application/json','X-Token':TOKEN},
     body: body ? JSON.stringify(body) : undefined
   });
+  // 403 = 本页面的 TOKEN 已经不被这个后台认可，说明后台重启过（换了新进程）
+  if(r.status === 403 && !EXITING){
+    reloadForRestart();
+    throw new Error('页面已过期，正在自动刷新…如未刷新请按 F5');
+  }
   const j = await r.json();
   if (j.error) throw new Error(j.error);
   return j;
+}
+// ---- 后台进程换了就自动刷新恢复 ----
+// 每次启动 exe 都会重新生成 TOKEN/TID。页面拿旧 TOKEN 请求只会得到 403，
+// 表现为「点按钮没反应/报错」。这里主动识别并整页重载，重载后自动接上新进程。
+let _netFailAt = 0, _netState = 'ok', _reloading = false;
+function setConnBar(state){
+  if(state === _netState) return;
+  _netState = state;
+  let b = document.getElementById('connBar');
+  if(state === 'ok'){ if(b) b.remove(); return; }
+  if(!b){
+    b = document.createElement('div'); b.id = 'connBar';
+    b.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:9999;color:#fff;padding:10px 18px;' +
+      'font-size:14px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.25);transition:background .3s';
+    document.body.insertBefore(b, document.body.firstChild);
+  }
+  if(state === 'warn'){ b.style.background = '#b45309'; b.textContent = '与后台服务的连接中断，正在自动重连…'; }
+  else { b.style.background = '#b91c1c';
+         b.textContent = '后台服务未在运行。双击「ShellCrash部署器.exe」后本页面会自动刷新恢复，已保存的配置不会丢失。'; }
+}
+function netFail(){
+  if(EXITING) return;
+  if(!_netFailAt) _netFailAt = Date.now();
+  setConnBar((Date.now() - _netFailAt) / 1000 >= 12 ? 'lost' : 'warn');
+}
+function netOk(){ _netFailAt = 0; setConnBar('ok'); }
+function reloadForRestart(){
+  if(_reloading || EXITING) return;
+  _reloading = true;
+  // 防刷新风暴：60 秒内最多自动刷新 3 次，超过就停在提示条上让用户手动处理
+  let n = 0, t = 0;
+  try{ n = +(sessionStorage.getItem('wbReloadN') || 0); t = +(sessionStorage.getItem('wbReloadT') || 0); }catch(e){}
+  if(!t || Date.now() - t > 60000){ n = 0; t = Date.now(); }
+  if(n >= 3){ setConnBar('lost'); return; }
+  try{ sessionStorage.setItem('wbReloadN', n + 1); sessionStorage.setItem('wbReloadT', t); }catch(e){}
+  setConnBar('warn');
+  const b = document.getElementById('connBar');
+  if(b){ b.style.background = '#0369a1'; b.textContent = '后台服务已重新启动，正在自动刷新页面…'; }
+  setTimeout(()=>{ try{ location.reload(); }catch(e){} }, 500);
+}
+function pingOnce(){
+  if(EXITING) return Promise.resolve();
+  return fetch('/api/ping', {cache:'no-store'}).then(r=>{
+    if(!r.ok){ netFail(); return; }
+    return r.json().then(j=>{
+      if(j && j.tid && j.tid !== TID){ reloadForRestart(); return; }
+      netOk();
+    }).catch(()=>netOk());
+  }).catch(()=>netFail());
 }
 function cfg(){
   return {
@@ -772,6 +856,7 @@ document.getElementById('btnClear').onclick = ()=>{ logEl.innerHTML=''; lastIdx=
 document.getElementById('btnExit').onclick = async () => {
   if(curRun){ toast('任务正在执行，等它跑完再退出'); return; }
   if(!confirm('退出程序？\n\n退出后这个页面会失效，需要重新双击 exe 才能再用。')) return;
+  EXITING = true;   // 主动退出：别再报「后台服务未在运行」
   try{ await api('/api/exit', {}); }catch(e){}
   document.body.innerHTML =
     '<div style="display:flex;align-items:center;justify-content:center;height:100vh;' +
@@ -787,7 +872,7 @@ document.getElementById('btnExit').onclick = async () => {
     await new Promise(r=>setTimeout(r,500));
   }
 })();
-setInterval(()=>{ fetch('/api/ping').catch(()=>{}); }, 5000);
+setInterval(pingOnce, 5000);
 // 页面关闭/刷新时通知后台：sendBeacon 发 POST，另有 keepalive fetch 双保险。
 // 刷新场景：pagehide 发 bye → 新页面加载后 ping 会撤销，不会误关。
 function sendBye(){
@@ -984,7 +1069,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/", "/index.html"):
             html = (PAGE.replace("__APP_NAME__", APP_NAME)
                         .replace("__VERSION__", VERSION)
-                        .replace("__TOKEN__", TOKEN))
+                        .replace("__TOKEN__", TOKEN)
+                        .replace("__TID__", TID))
             return self._send(200, html, "text/html; charset=utf-8")
         if self.path.startswith("/api/ping"):
             # 心跳：不需要 token，同时用于「重复双击就切到已有窗口」的探测
@@ -993,12 +1079,13 @@ class Handler(BaseHTTPRequestHandler):
             with BEAT_LOCK:
                 beats = len(STATE["beats"])
             return self._send(200, {"app": APP_NAME, "version": VERSION,
-                                    "port": STATE.get("port"),
+                                    "port": STATE.get("port"), "tid": TID,
                                     "busy": any_run_active(), "beats": beats})
         if self.path.startswith("/api/bye"):
             # 页面关闭信号：sendBeacon 发的是 POST，这里兼容 GET 请求。
             if STATE.get("page_closed") is None:
                 STATE["page_closed"] = time.time()
+                applog("收到页面关闭信号 bye")
             return self._send(200, {"ok": True})
         if not self._auth():
             return self._send(403, {"error": "无权限"})
@@ -1030,6 +1117,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/api/bye"):
             if STATE.get("page_closed") is None:
                 STATE["page_closed"] = time.time()
+                applog("收到页面关闭信号 bye")
             return self._send(200, {"ok": True})
         if not self._auth():
             return self._send(403, {"error": "无权限"})
@@ -1083,6 +1171,7 @@ def serve(port, open_browser=True):
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     threading.Thread(target=watchdog, daemon=True).start()
     print("%s v%s 已启动：%s" % (APP_NAME, VERSION, url))
+    applog("启动 v%s 端口 %d tid=%s 日志=%s" % (VERSION, port, TID, LOG_PATH))
     httpd.serve_forever()
 
 
