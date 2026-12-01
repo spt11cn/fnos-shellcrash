@@ -42,10 +42,10 @@
 
 1. 取 `ShellCrashDeployer.exe`（单文件、免安装，Windows 10/11）：直接下载仓库里的
    [`dist/ShellCrashDeployer.exe`](dist/ShellCrashDeployer.exe)，或到
-   [Releases](https://github.com/spt11cn/fnos-shellcrash/releases) 页面取最新版（当前 **v1.8**）。
+   [Releases](https://github.com/spt11cn/fnos-shellcrash/releases) 页面取最新版（当前 **v1.9**）。
 
    校验（可选）：`certutil -hashfile ShellCrashDeployer.exe SHA256` 应为
-   `fe93bd445cd0e6ca6fc5bcc0dd32331380d346435bded75ccabdab5b3370d72e`（14,924,501 字节）。
+   `65f046094c52032d40d5cc0f9779ff1837592a0b59e5bbded26f68ccd98e64c9`（14,924,837 字节）。
 2. 双击运行，浏览器自动打开 `http://127.0.0.1:8799`。
 3. 依次点：**扫描局域网 → 选中带 `飞牛 fnOS` 标签的设备 → 填用户名密码 → ① 环境体检 → ② 一键部署 → ③ 验证连通**。
 

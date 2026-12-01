@@ -49,7 +49,7 @@ except Exception:  # 开发态直接读目录
                 SCRIPTS[_n] = f.read()
 
 APP_NAME = "ShellCrash 飞牛 NAS 部署器"
-VERSION = "1.8"
+VERSION = "1.9"
 TOKEN = secrets.token_urlsafe(18)
 # 每次进程启动都不同的短指纹，随 /api/ping 明文返回（不可反推 TOKEN）。
 # 旧页面发现自己的 TID 与后台不一致 = 后台已经换了一个新进程 → 自动刷新拿新页面。
@@ -704,14 +704,21 @@ function setConnBar(state){
       'font-size:14px;text-align:center;box-shadow:0 2px 10px rgba(0,0,0,.25);transition:background .3s';
     document.body.insertBefore(b, document.body.firstChild);
   }
-  if(state === 'warn'){ b.style.background = '#b45309'; b.textContent = '与后台服务的连接中断，正在自动重连…'; }
+  const retry = '<a href="#" onclick="location.reload();return false" style="color:#fff;' +
+    'text-decoration:underline;margin-left:10px;cursor:pointer">立即刷新</a>';
+  if(state === 'warn'){ b.style.background = '#b45309';
+    b.innerHTML = '与后台服务的连接中断，正在自动重连…' + retry; }
   else { b.style.background = '#b91c1c';
-         b.textContent = '后台服务未在运行。双击「ShellCrash部署器.exe」后本页面会自动刷新恢复，已保存的配置不会丢失。'; }
+         b.innerHTML = '后台服务未在运行。双击「ShellCrash部署器.exe」后本页面会自动刷新恢复，已保存的配置不会丢失。' + retry; }
 }
+// 网络抖动（切标签页、面板切走、电脑睡眠唤醒、后台刚重启）很常见：
+// 前 15 秒静默自愈，持续 30 秒才升级成红条，避免一次慢请求就弹提示。
 function netFail(){
   if(EXITING) return;
   if(!_netFailAt) _netFailAt = Date.now();
-  setConnBar((Date.now() - _netFailAt) / 1000 >= 12 ? 'lost' : 'warn');
+  const sec = (Date.now() - _netFailAt) / 1000;
+  if(sec < 15) return;
+  setConnBar(sec >= 30 ? 'lost' : 'warn');
 }
 function netOk(){ _netFailAt = 0; setConnBar('ok'); }
 function reloadForRestart(){
@@ -1160,8 +1167,17 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"error": "not found"})
 
 
+class Server(ThreadingHTTPServer):
+    """listen backlog 默认只有 5。页面打开/刷新时会同时来 beat 长连接 + ping + state + 日志轮询，
+    瞬时超过 5 个就可能有连接被直接 RST，前端 fetch 立刻失败 → 误报「连接中断」。
+    放到 128 之后，这种偶发断连基本消失。"""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 128
+
+
 def serve(port, open_browser=True):
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd = Server(("127.0.0.1", port), Handler)
     STATE["httpd"] = httpd
     STATE["port"] = port
     STATE["last_ping"] = time.time()
